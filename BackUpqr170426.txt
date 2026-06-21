@@ -1,0 +1,739 @@
+"""
+App de gestion de invitaciones QR para congresos
+Envia emails con codigos QR adjuntos y escanea asistencia
+"""
+
+import tkinter as tk
+from tkinter import ttk, messagebox, filedialog
+import smtplib
+from email.mime.multipart import MIMEMultipart
+from email.mime.text import MIMEText
+from email.mime.image import MIMEImage
+import csv
+import os
+import threading
+import logging
+import qrcode
+from io import BytesIO
+from datetime import datetime
+
+# para el escaner
+import cv2
+
+# para importar excel
+import openpyxl
+
+# configurar el log
+logging.basicConfig(
+    filename="EmailApp.log",
+    level=logging.INFO,
+    format="%(asctime)s - %(levelname)s - %(message)s"
+)
+
+# ----- archivos csv -----
+
+ARCHIVO_EMAILS = "email.csv"
+ARCHIVO_RESPUESTAS = "response.csv"
+
+CABECERA_EMAILS = ["N", "Nombre", "Apellidos", "Empresa", "Cargo", "Email", "Replied", "Attended", "id"]
+CABECERA_RESPUESTAS = ["Nombre", "Apellidos", "Empresa", "Cargo", "Email", "Timestamp"]
+
+
+def preparar_csv(nombre_archivo, cabecera):
+    """crea el csv con la cabecera si no existe todavia"""
+    if not os.path.exists(nombre_archivo):
+        with open(nombre_archivo, "w", newline="", encoding="utf-8") as f:
+            writer = csv.writer(f)
+            writer.writerow(cabecera)
+
+
+def leer_csv(nombre_archivo):
+    """lee todas las filas del csv y las devuelve como lista de diccionarios"""
+    filas = []
+    if not os.path.exists(nombre_archivo):
+        return filas
+    with open(nombre_archivo, "r", newline="", encoding="utf-8") as f:
+        reader = csv.DictReader(f)
+        for fila in reader:
+            filas.append(fila)
+    return filas
+
+
+def guardar_csv(nombre_archivo, cabecera, filas):
+    """sobreescribe el csv entero con los datos que le pasemos"""
+    with open(nombre_archivo, "w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=cabecera)
+        writer.writeheader()
+        for fila in filas:
+            writer.writerow(fila)
+
+
+def siguiente_numero(datos):
+    """calcula el siguiente N para la tabla"""
+    if not datos:
+        return 1
+    nums = []
+    for d in datos:
+        try:
+            nums.append(int(d["N"]))
+        except (ValueError, KeyError):
+            pass
+    if not nums:
+        return 1
+    return max(nums) + 1
+
+
+def generar_id(email):
+    """genera el id a partir del hash del email"""
+    return str(hash(email))
+
+
+def crear_qr_en_memoria(contenido):
+    """genera un qr en memoria y devuelve los bytes png"""
+    qr = qrcode.QRCode(version=1, box_size=10, border=4)
+    qr.add_data(contenido)
+    qr.make(fit=True)
+    img = qr.make_image(fill_color="black", back_color="white")
+
+    buffer = BytesIO()
+    img.save(buffer, format="PNG")
+    buffer.seek(0)
+    return buffer.read()
+
+
+# ----- ventana de login -----
+
+class VentanaLogin:
+    def __init__(self, root):
+        self.root = root
+        self.servidor = None  # aqui se guarda la conexion smtp
+        self.email_usuario = None
+
+        self.ventana = tk.Toplevel(root)
+        self.ventana.title("Iniciar sesion - SMTP")
+        self.ventana.geometry("380x200")
+        self.ventana.resizable(False, False)
+        self.ventana.grab_set()  # modal
+
+        # centrar un poco la ventana
+        self.ventana.update_idletasks()
+        ancho = self.ventana.winfo_width()
+        alto = self.ventana.winfo_height()
+        x = (self.ventana.winfo_screenwidth() // 2) - (ancho // 2)
+        y = (self.ventana.winfo_screenheight() // 2) - (alto // 2)
+        self.ventana.geometry(f"+{x}+{y}")
+
+        frame = ttk.Frame(self.ventana, padding=20)
+        frame.pack(fill="both", expand=True)
+
+        ttk.Label(frame, text="Email:").grid(row=0, column=0, sticky="w", pady=5)
+        self.entrada_email = ttk.Entry(frame, width=35)
+        self.entrada_email.grid(row=0, column=1, pady=5)
+
+        ttk.Label(frame, text="Contraseña:").grid(row=1, column=0, sticky="w", pady=5)
+        self.entrada_pass = ttk.Entry(frame, width=35, show="*")
+        self.entrada_pass.grid(row=1, column=1, pady=5)
+
+        self.btn_login = ttk.Button(frame, text="Conectar", command=self.intentar_login)
+        self.btn_login.grid(row=2, column=0, columnspan=2, pady=15)
+
+        self.ventana.protocol("WM_DELETE_WINDOW", self.al_cerrar)
+
+    def intentar_login(self):
+        email = self.entrada_email.get().strip()
+        passwd = self.entrada_pass.get().strip()
+
+        if not email or not passwd:
+            messagebox.showwarning("Aviso", "Rellena email y contraseña", parent=self.ventana)
+            return
+
+        try:
+            servidor = smtplib.SMTP("smtp.gmail.com", 587)
+            servidor.ehlo()
+            servidor.starttls()
+            servidor.login(email, passwd)
+
+            self.servidor = servidor
+            self.email_usuario = email
+            logging.info(f"Login correcto con {email}")
+            self.ventana.destroy()
+
+        except smtplib.SMTPAuthenticationError:
+            messagebox.showerror("Error", "Credenciales incorrectas.\nSi usas Gmail necesitas una contraseña de aplicacion.", parent=self.ventana)
+            logging.warning(f"Fallo de autenticacion para {email}")
+        except Exception as e:
+            messagebox.showerror("Error", f"No se pudo conectar:\n{e}", parent=self.ventana)
+            logging.error(f"Error de conexion: {e}")
+
+    def al_cerrar(self):
+        # si cierra sin login, cerramos todo
+        self.root.destroy()
+
+
+# ----- app principal -----
+
+class AppPrincipal:
+    def __init__(self, root, servidor_smtp, email_remitente):
+        self.root = root
+        self.servidor = servidor_smtp
+        self.email_remitente = email_remitente
+
+        self.root.title("Gestor de Invitaciones QR - Congresos")
+        self.root.geometry("960x600")
+
+        # datos en memoria
+        self.datos = leer_csv(ARCHIVO_EMAILS)
+
+        # crear las pestanas
+        self.notebook = ttk.Notebook(root)
+        self.notebook.pack(fill="both", expand=True, padx=5, pady=5)
+
+        # pestaña 1: base de datos
+        self.tab_bd = ttk.Frame(self.notebook)
+        self.notebook.add(self.tab_bd, text="Base de Datos")
+        self.montar_pestana_bd()
+
+        # pestaña 2: enviar email
+        self.tab_email = ttk.Frame(self.notebook)
+        self.notebook.add(self.tab_email, text="Enviar Email")
+        self.montar_pestana_email()
+
+        # pestaña 3: escaner qr
+        self.tab_qr = ttk.Frame(self.notebook)
+        self.notebook.add(self.tab_qr, text="Escáner QR")
+        self.montar_pestana_qr()
+
+        # variables para la camara
+        self.camara_activa = False
+        self.captura = None
+
+        # cargar datos iniciales en la tabla
+        self.refrescar_tabla()
+
+        # al cerrar la ventana
+        self.root.protocol("WM_DELETE_WINDOW", self.al_cerrar_app)
+
+    # --- pestaña base de datos ---
+
+    def montar_pestana_bd(self):
+        frame_tabla = ttk.Frame(self.tab_bd)
+        frame_tabla.pack(fill="both", expand=True, padx=10, pady=10)
+
+        columnas = ("N", "Nombre", "Apellidos", "Empresa", "Cargo", "Email", "Replied", "Attended", "id")
+        self.tabla = ttk.Treeview(frame_tabla, columns=columnas, show="headings", height=20)
+
+        # configurar las columnas
+        anchos = {"N": 40, "Nombre": 100, "Apellidos": 110, "Empresa": 120,
+                  "Cargo": 100, "Email": 180, "Replied": 60, "Attended": 65, "id": 120}
+        for col in columnas:
+            self.tabla.heading(col, text=col)
+            self.tabla.column(col, width=anchos.get(col, 100), minwidth=40)
+
+        # scrollbar vertical
+        scroll_y = ttk.Scrollbar(frame_tabla, orient="vertical", command=self.tabla.yview)
+        self.tabla.configure(yscrollcommand=scroll_y.set)
+
+        self.tabla.pack(side="left", fill="both", expand=True)
+        scroll_y.pack(side="right", fill="y")
+
+        # al hacer clic en una fila
+        self.tabla.bind("<<TreeviewSelect>>", self.al_seleccionar_fila)
+
+    def refrescar_tabla(self):
+        """borra la tabla y la vuelve a llenar con los datos actuales"""
+        for item in self.tabla.get_children():
+            self.tabla.delete(item)
+
+        self.datos = leer_csv(ARCHIVO_EMAILS)
+        for fila in self.datos:
+            valores = (
+                fila.get("N", ""),
+                fila.get("Nombre", ""),
+                fila.get("Apellidos", ""),
+                fila.get("Empresa", ""),
+                fila.get("Cargo", ""),
+                fila.get("Email", ""),
+                fila.get("Replied", ""),
+                fila.get("Attended", ""),
+                fila.get("id", "")
+            )
+            self.tabla.insert("", "end", values=valores)
+
+    def al_seleccionar_fila(self, evento):
+        """cuando seleccionas una fila rellena los campos de enviar email"""
+        seleccion = self.tabla.selection()
+        if not seleccion:
+            return
+
+        valores = self.tabla.item(seleccion[0])["values"]
+        # limpiar campos y rellenar
+        self.campo_nombre.delete(0, tk.END)
+        self.campo_nombre.insert(0, valores[1])
+
+        self.campo_apellidos.delete(0, tk.END)
+        self.campo_apellidos.insert(0, valores[2])
+
+        self.campo_empresa.delete(0, tk.END)
+        self.campo_empresa.insert(0, valores[3])
+
+        self.campo_cargo.delete(0, tk.END)
+        self.campo_cargo.insert(0, valores[4])
+
+        self.campo_email.delete(0, tk.END)
+        self.campo_email.insert(0, valores[5])
+
+        # cambiar a la pestaña de enviar email
+        self.notebook.select(self.tab_email)
+
+    # --- pestaña enviar email ---
+
+    def montar_pestana_email(self):
+        frame_campos = ttk.LabelFrame(self.tab_email, text="Datos del contacto", padding=15)
+        frame_campos.pack(fill="x", padx=15, pady=10)
+
+        # campos del formulario
+        ttk.Label(frame_campos, text="Nombre:").grid(row=0, column=0, sticky="w", pady=4)
+        self.campo_nombre = ttk.Entry(frame_campos, width=40)
+        self.campo_nombre.grid(row=0, column=1, pady=4, padx=5)
+
+        ttk.Label(frame_campos, text="Apellidos:").grid(row=1, column=0, sticky="w", pady=4)
+        self.campo_apellidos = ttk.Entry(frame_campos, width=40)
+        self.campo_apellidos.grid(row=1, column=1, pady=4, padx=5)
+
+        ttk.Label(frame_campos, text="Empresa:").grid(row=2, column=0, sticky="w", pady=4)
+        self.campo_empresa = ttk.Entry(frame_campos, width=40)
+        self.campo_empresa.grid(row=2, column=1, pady=4, padx=5)
+
+        ttk.Label(frame_campos, text="Cargo:").grid(row=3, column=0, sticky="w", pady=4)
+        self.campo_cargo = ttk.Entry(frame_campos, width=40)
+        self.campo_cargo.grid(row=3, column=1, pady=4, padx=5)
+
+        ttk.Label(frame_campos, text="Email:").grid(row=4, column=0, sticky="w", pady=4)
+        self.campo_email = ttk.Entry(frame_campos, width=40)
+        self.campo_email.grid(row=4, column=1, pady=4, padx=5)
+
+        # checkbox de CC
+        self.usar_cc = tk.BooleanVar()
+        ttk.Checkbutton(frame_campos, text="Añadir CC", variable=self.usar_cc).grid(
+            row=5, column=0, columnspan=2, sticky="w", pady=4
+        )
+
+        # botones
+        frame_botones = ttk.Frame(self.tab_email)
+        frame_botones.pack(fill="x", padx=15, pady=5)
+
+        ttk.Button(frame_botones, text="Enviar Email", command=self.enviar_email).pack(side="left", padx=5)
+        ttk.Button(frame_botones, text="Importar Excel", command=self.importar_excel).pack(side="left", padx=5)
+        ttk.Button(frame_botones, text="Limpiar campos", command=self.limpiar_campos).pack(side="left", padx=5)
+
+        # barra de estado
+        self.label_estado = ttk.Label(self.tab_email, text="Listo", foreground="gray")
+        self.label_estado.pack(fill="x", padx=15, pady=10)
+
+    def limpiar_campos(self):
+        self.campo_nombre.delete(0, tk.END)
+        self.campo_apellidos.delete(0, tk.END)
+        self.campo_empresa.delete(0, tk.END)
+        self.campo_cargo.delete(0, tk.END)
+        self.campo_email.delete(0, tk.END)
+
+    def enviar_email(self):
+        nombre = self.campo_nombre.get().strip()
+        apellidos = self.campo_apellidos.get().strip()
+        empresa = self.campo_empresa.get().strip()
+        cargo = self.campo_cargo.get().strip()
+        email_dest = self.campo_email.get().strip()
+
+        if not email_dest:
+            messagebox.showwarning("Aviso", "El campo Email es obligatorio")
+            return
+
+        # pedir CC si esta marcado
+        lista_cc = []
+        if self.usar_cc.get():
+            cc_texto = tk.simpledialog.askstring(
+                "CC", "Emails en CC (separados por coma):",
+                parent=self.root
+            )
+            if cc_texto:
+                lista_cc = [e.strip() for e in cc_texto.split(",") if e.strip()]
+
+        try:
+            self.enviar_un_email(nombre, apellidos, empresa, cargo, email_dest, lista_cc)
+            self.label_estado.config(text=f"Email enviado a {email_dest}", foreground="green")
+            messagebox.showinfo("Enviado", f"Email enviado correctamente a {email_dest}")
+            self.limpiar_campos()
+        except Exception as e:
+            self.label_estado.config(text=f"Error: {e}", foreground="red")
+            messagebox.showerror("Error", f"No se pudo enviar:\n{e}")
+            logging.error(f"Error enviando a {email_dest}: {e}")
+
+    def enviar_un_email(self, nombre, apellidos, empresa, cargo, email_dest, lista_cc=None):
+        """monta el email con el QR adjunto y lo envia"""
+        if lista_cc is None:
+            lista_cc = []
+
+        id_contacto = generar_id(email_dest)
+        datos_qr = crear_qr_en_memoria(id_contacto)
+
+        # montar el mensaje
+        msg = MIMEMultipart()
+        msg["From"] = self.email_remitente
+        msg["To"] = email_dest
+        msg["Subject"] = f"Invitación QR | Sociograph | {nombre} | {empresa}"
+
+        if lista_cc:
+            msg["Cc"] = ", ".join(lista_cc)
+
+        # cuerpo del email
+        cuerpo = f"""Hola {nombre},
+
+Te enviamos tu invitación con código QR para el congreso.
+
+Por favor, presenta este QR en la entrada para registrar tu asistencia.
+
+Un saludo,
+Sociograph"""
+
+        msg.attach(MIMEText(cuerpo, "plain"))
+
+        # adjuntar el qr
+        imagen_qr = MIMEImage(datos_qr, _subtype="png")
+        imagen_qr.add_header("Content-Disposition", "attachment", filename="invitacion_qr.png")
+        msg.attach(imagen_qr)
+
+        # destinatarios totales (To + CC)
+        todos_dest = [email_dest] + lista_cc
+        self.servidor.sendmail(self.email_remitente, todos_dest, msg.as_string())
+
+        logging.info(f"Email enviado a {email_dest} (CC: {lista_cc})")
+
+        # guardar en csv
+        self.datos = leer_csv(ARCHIVO_EMAILS)
+        num = siguiente_numero(self.datos)
+        nueva_fila = {
+            "N": str(num),
+            "Nombre": nombre,
+            "Apellidos": apellidos,
+            "Empresa": empresa,
+            "Cargo": cargo,
+            "Email": email_dest,
+            "Replied": "False",
+            "Attended": "False",
+            "id": id_contacto
+        }
+        self.datos.append(nueva_fila)
+        guardar_csv(ARCHIVO_EMAILS, CABECERA_EMAILS, self.datos)
+
+        # refrescar tabla
+        self.refrescar_tabla()
+
+    def importar_excel(self):
+        """abre dialogo para seleccionar un excel y envia emails masivamente"""
+        ruta = filedialog.askopenfilename(
+            title="Seleccionar archivo Excel",
+            filetypes=[("Archivos Excel", "*.xlsx *.xls")]
+        )
+        if not ruta:
+            return
+
+        # pedir CC si esta marcado
+        lista_cc = []
+        if self.usar_cc.get():
+            cc_texto = tk.simpledialog.askstring(
+                "CC", "Emails en CC (separados por coma):",
+                parent=self.root
+            )
+            if cc_texto:
+                lista_cc = [e.strip() for e in cc_texto.split(",") if e.strip()]
+
+        # leer el excel
+        try:
+            wb = openpyxl.load_workbook(ruta)
+            hoja = wb.active
+        except Exception as e:
+            messagebox.showerror("Error", f"No se pudo abrir el Excel:\n{e}")
+            return
+
+        # buscar las columnas por nombre en la primera fila
+        cabeceras = {}
+        for col_idx, celda in enumerate(hoja[1]):
+            if celda.value:
+                cabeceras[str(celda.value).lower().strip()] = col_idx
+
+        # mapear nombres de columna (flexibilidad por si varian un poco)
+        def buscar_col(posibles):
+            for nombre in posibles:
+                if nombre in cabeceras:
+                    return cabeceras[nombre]
+            return None
+
+        col_nombre = buscar_col(["nombre"])
+        col_apellidos = buscar_col(["apellidos", "apellido"])
+        col_empresa = buscar_col(["empresa", "compañia", "company"])
+        col_cargo = buscar_col(["cargo", "puesto", "position"])
+        col_email = buscar_col(["email", "correo", "mail"])
+
+        if col_email is None:
+            messagebox.showerror("Error", "No se encontro la columna 'Email' en el Excel")
+            return
+
+        # recoger contactos
+        contactos = []
+        for fila in hoja.iter_rows(min_row=2, values_only=True):
+            email_val = fila[col_email] if col_email is not None else None
+            if not email_val:
+                continue
+
+            contacto = {
+                "nombre": str(fila[col_nombre]).strip() if col_nombre is not None and fila[col_nombre] else "",
+                "apellidos": str(fila[col_apellidos]).strip() if col_apellidos is not None and fila[col_apellidos] else "",
+                "empresa": str(fila[col_empresa]).strip() if col_empresa is not None and fila[col_empresa] else "",
+                "cargo": str(fila[col_cargo]).strip() if col_cargo is not None and fila[col_cargo] else "",
+                "email": str(email_val).strip()
+            }
+            contactos.append(contacto)
+
+        if not contactos:
+            messagebox.showinfo("Info", "No se encontraron contactos en el Excel")
+            return
+
+        # confirmar envio
+        resp = messagebox.askyesno("Confirmar", f"Se van a enviar {len(contactos)} emails.\n¿Continuar?")
+        if not resp:
+            return
+
+        # enviar en hilo aparte para no bloquear la interfaz
+        hilo = threading.Thread(
+            target=self.envio_masivo,
+            args=(contactos, lista_cc),
+            daemon=True
+        )
+        hilo.start()
+
+    def envio_masivo(self, contactos, lista_cc):
+        """envia emails a una lista de contactos (se ejecuta en un hilo)"""
+        total = len(contactos)
+        enviados = 0
+        errores = 0
+
+        for i, c in enumerate(contactos):
+            try:
+                self.enviar_un_email(
+                    c["nombre"], c["apellidos"], c["empresa"],
+                    c["cargo"], c["email"], lista_cc
+                )
+                enviados += 1
+            except Exception as e:
+                errores += 1
+                logging.error(f"Error en envio masivo ({c['email']}): {e}")
+
+            # actualizar estado en el hilo principal
+            self.root.after(0, lambda i=i: self.label_estado.config(
+                text=f"Enviando... {i+1}/{total}",
+                foreground="blue"
+            ))
+
+        # mensaje final
+        def mostrar_resultado():
+            self.label_estado.config(
+                text=f"Completado: {enviados} enviados, {errores} errores",
+                foreground="green" if errores == 0 else "orange"
+            )
+            messagebox.showinfo(
+                "Envio masivo completado",
+                f"Enviados: {enviados}\nErrores: {errores}"
+            )
+
+        self.root.after(0, mostrar_resultado)
+
+    # --- pestaña escaner QR ---
+
+    def montar_pestana_qr(self):
+        frame_qr = ttk.Frame(self.tab_qr, padding=20)
+        frame_qr.pack(fill="both", expand=True)
+
+        ttk.Label(frame_qr, text="Escáner de asistencia QR", font=("", 14, "bold")).pack(pady=10)
+        ttk.Label(frame_qr, text="Pulsa 'Abrir Cámara' para escanear los QR de los asistentes").pack(pady=5)
+
+        frame_btns = ttk.Frame(frame_qr)
+        frame_btns.pack(pady=15)
+
+        self.btn_abrir_cam = ttk.Button(frame_btns, text="Abrir Cámara", command=self.abrir_camara)
+        self.btn_abrir_cam.pack(side="left", padx=10)
+
+        self.btn_cerrar_cam = ttk.Button(frame_btns, text="Cerrar Cámara", command=self.cerrar_camara, state="disabled")
+        self.btn_cerrar_cam.pack(side="left", padx=10)
+
+        self.label_estado_qr = ttk.Label(frame_qr, text="Cámara inactiva", foreground="gray")
+        self.label_estado_qr.pack(pady=10)
+
+    def abrir_camara(self):
+        """abre la webcam y busca codigos QR"""
+        self.camara_activa = True
+        self.btn_abrir_cam.config(state="disabled")
+        self.btn_cerrar_cam.config(state="normal")
+        self.label_estado_qr.config(text="Iniciando cámara...", foreground="blue")
+
+        # lanzar en hilo para no bloquear
+        hilo = threading.Thread(target=self.bucle_camara, daemon=True)
+        hilo.start()
+
+    def bucle_camara(self):
+        """bucle principal de la camara, detecta QRs"""
+        self.captura = cv2.VideoCapture(0)
+
+        if not self.captura.isOpened():
+            self.root.after(0, lambda: messagebox.showerror("Error", "No se pudo abrir la cámara"))
+            self.root.after(0, self.cerrar_camara)
+            return
+
+        detector = cv2.QRCodeDetector()
+
+        self.root.after(0, lambda: self.label_estado_qr.config(
+            text="Cámara activa - Mostrando feed...", foreground="green"
+        ))
+
+        while self.camara_activa:
+            ret, frame = self.captura.read()
+            if not ret:
+                break
+
+            # intentar detectar qr
+            valor, pts, _ = detector.detectAndDecode(frame)
+
+            # dibujar rectangulo si detecta algo
+            if pts is not None and len(pts) > 0:
+                pts_int = pts[0].astype(int)
+                for i in range(len(pts_int)):
+                    cv2.line(frame, tuple(pts_int[i]), tuple(pts_int[(i+1) % len(pts_int)]),
+                             (0, 255, 0), 3)
+
+            cv2.imshow("Escaner QR - Pulsa Q para cerrar", frame)
+
+            # si detecto un valor
+            if valor:
+                self.root.after(0, lambda v=valor: self.procesar_qr(v))
+                break
+
+            # comprobar si se pulsa Q para salir
+            tecla = cv2.waitKey(1) & 0xFF
+            if tecla == ord('q'):
+                break
+
+        # limpiar
+        if self.captura is not None:
+            self.captura.release()
+        cv2.destroyAllWindows()
+        self.captura = None
+
+        self.root.after(0, self.cerrar_camara)
+
+    def procesar_qr(self, valor_qr):
+        """comprueba si el QR coincide con algun contacto"""
+        datos = leer_csv(ARCHIVO_EMAILS)
+
+        encontrado = False
+        for fila in datos:
+            if fila.get("id", "") == valor_qr:
+                encontrado = True
+
+                # marcar asistencia
+                fila["Attended"] = "True"
+                guardar_csv(ARCHIVO_EMAILS, CABECERA_EMAILS, datos)
+
+                # añadir o actualizar en response.csv
+                self.registrar_asistencia(fila)
+
+                # refrescar tabla
+                self.refrescar_tabla()
+
+                nombre_completo = f"{fila.get('Nombre', '')} {fila.get('Apellidos', '')}".strip()
+                messagebox.showinfo(
+                    "Asistencia registrada",
+                    f"Bienvenido/a: {nombre_completo}\nEmpresa: {fila.get('Empresa', '')}"
+                )
+                logging.info(f"Asistencia registrada: {nombre_completo} ({fila.get('Email', '')})")
+                break
+
+        if not encontrado:
+            messagebox.showwarning("QR no reconocido", "Este código QR no corresponde a ningún invitado registrado.")
+            logging.warning(f"QR no reconocido: {valor_qr}")
+
+    def registrar_asistencia(self, datos_contacto):
+        """añade o actualiza la entrada en response.csv"""
+        respuestas = leer_csv(ARCHIVO_RESPUESTAS)
+
+        timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+        # ver si ya existe por email
+        ya_existe = False
+        for r in respuestas:
+            if r.get("Email", "") == datos_contacto.get("Email", ""):
+                r["Timestamp"] = timestamp
+                ya_existe = True
+                break
+
+        if not ya_existe:
+            nueva = {
+                "Nombre": datos_contacto.get("Nombre", ""),
+                "Apellidos": datos_contacto.get("Apellidos", ""),
+                "Empresa": datos_contacto.get("Empresa", ""),
+                "Cargo": datos_contacto.get("Cargo", ""),
+                "Email": datos_contacto.get("Email", ""),
+                "Timestamp": timestamp
+            }
+            respuestas.append(nueva)
+
+        guardar_csv(ARCHIVO_RESPUESTAS, CABECERA_RESPUESTAS, respuestas)
+
+    def cerrar_camara(self):
+        """para la camara y actualiza los botones"""
+        self.camara_activa = False
+        self.btn_abrir_cam.config(state="normal")
+        self.btn_cerrar_cam.config(state="disabled")
+        self.label_estado_qr.config(text="Cámara inactiva", foreground="gray")
+
+    # --- cerrar app ---
+
+    def al_cerrar_app(self):
+        """cierra la conexion smtp y la ventana"""
+        self.camara_activa = False
+        try:
+            if self.servidor:
+                self.servidor.quit()
+        except Exception:
+            pass
+        self.root.destroy()
+
+
+# ----- punto de entrada -----
+
+def main():
+    # preparar los csv
+    preparar_csv(ARCHIVO_EMAILS, CABECERA_EMAILS)
+    preparar_csv(ARCHIVO_RESPUESTAS, CABECERA_RESPUESTAS)
+
+    root = tk.Tk()
+    root.withdraw()  # ocultar hasta que se logee
+
+    # necesitamos simpledialog para el CC
+    import tkinter.simpledialog as simpledialog
+    tk.simpledialog = simpledialog
+
+    # mostrar login
+    login = VentanaLogin(root)
+    root.wait_window(login.ventana)
+
+    # si no se logeo, salir
+    if login.servidor is None:
+        return
+
+    # mostrar la app principal
+    root.deiconify()
+    app = AppPrincipal(root, login.servidor, login.email_usuario)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()

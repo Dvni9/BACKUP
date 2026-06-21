@@ -1,0 +1,1199 @@
+"""
+Esta es la aplicación de captación de SocioGraph 
+Author: Dvni (DSML) 
+
+Start time: 04/03/2026
+Finish time:
+ 
+
+Por ahora solo Dios y yo sabemos como funciona esto (330 líneas), si lo ves y tiene más de 1000, posiblemente solo
+Dios sepa como funciona. Lo voy a intentar dejar lo más comentado posible
+"""
+
+#pip install PyQt5 PyQtWebEngine requests openpyxl
+
+import sys
+import os
+import socket
+import webbrowser
+import requests
+from typing import Dict, Any, List, Optional
+from PyQt5.QtWebEngineWidgets import QWebEngineView
+from PyQt5.QtCore import QUrl
+from config import SERVER_URL, AGENT_ID
+from PyQt5.QtWidgets import (
+    QApplication,
+    QWidget,
+    QLabel,
+    QPushButton,
+    QComboBox,
+    QSpinBox,
+    QTextEdit,
+    QLineEdit,
+    QFileDialog,
+    QMessageBox,
+    QHBoxLayout,
+    QVBoxLayout,
+    QFormLayout,
+    QGroupBox,
+    QListWidget,
+    QListWidgetItem,
+)
+from PyQt5.QtCore import Qt
+from openpyxl import load_workbook
+from openpyxl.worksheet.worksheet import Worksheet
+from shared_excel_access import excel_file_lock, ExcelLockTimeout
+
+COL_REQUERIDAS = [
+    "NOMBRE",
+    "APELLIDO1",
+    "TELEFONO1",
+    "TELEFONO2",
+    "EMAIL",
+    "Respuesta",
+    "Observaciones",
+    "DOM_LOCALIDAD",
+    "DOM_CP_CD",
+    "SEXO_ID",
+    "EDAD",
+    "SEG_NM",
+]
+
+# Columna que usamos para marcar "en llamada activa"
+# Si no existe en el Excel se crea automáticamente al guardar por primera vez
+COL_EN_LLAMADA = "_En_llamada"
+
+# Respuesta que indica "no contestó": la fila va al final, no se descarta
+RESPUESTA_NO_CONTESTA = "6.   No contesta / no disponible"
+
+# Identificador único de este operador/equipo (hostname + PID)
+OPERADOR_ID = f"{socket.gethostname()}_{os.getpid()}"
+
+
+class CallApp(QWidget):
+    def __init__(self):
+        super().__init__()
+        self.excel_path: Optional[str] = None
+        self.excel_mtime: Optional[float] = None
+        self.current_row_disk_snapshot: Optional[Dict[str, Any]] = None
+        self.workbook = None
+        self.sheet: Optional[Worksheet] = None
+        self.col_index: Dict[str, int] = {}
+        self.rows_cache: List[Dict[str, Any]] = []
+        self.current_row_info: Optional[Dict[str, Any]] = None
+        self.softphone_window: Optional["SoftphoneWindow"] = None
+        self.script_docx_path: Optional[str] = None
+        self.requisitos_docx_path: Optional[str] = None
+        self.setWindowTitle("Gestor de Llamadas Excel")
+        self.resize(900, 500)
+        self._build_ui()
+        self._set_initial_state()
+        self._set_respuestas_options([])
+
+    def _set_respuestas_options(self, options: List[str]):
+        self.respuesta_combo.blockSignals(True)
+        try:
+            self.respuesta_combo.clear()
+            for opt in options:
+                self.respuesta_combo.addItem(str(opt))
+        finally:
+            self.respuesta_combo.blockSignals(False)
+
+    # INTERFAZ / UI 
+    def _build_ui(self):
+        main_layout = QHBoxLayout(self)
+        # zona izquierda: filtros y acción
+        left_box = QGroupBox("Filtros y acciones")
+        left_layout = QVBoxLayout()
+
+        # botón para selección de archivo Excel
+        file_layout = QHBoxLayout()
+        self.file_path_edit = QLineEdit()
+        self.file_path_edit.setPlaceholderText("Ruta al Excel compartido (.xlsx)")
+        browse_btn = QPushButton("Examinar")
+        browse_btn.clicked.connect(self.browse_excel)
+        load_btn = QPushButton("Cargar Excel")
+        load_btn.clicked.connect(self.load_excel_clicked)
+        file_layout.addWidget(self.file_path_edit)
+        file_layout.addWidget(browse_btn)
+        file_layout.addWidget(load_btn)
+
+        # Filtros
+        filters_box = QGroupBox("Filtros")
+        filters_layout = QFormLayout()
+        self.localidad_combo = QComboBox()
+        self.sexo_combo = QComboBox()
+        self.respuesta_filter_combo = QComboBox()
+        self.edad_min_spin = QSpinBox()
+        self.edad_min_spin.setRange(18, 98)
+        self.edad_min_spin.setValue(18)
+        self.edad_max_spin = QSpinBox()
+        self.edad_max_spin.setRange(19, 99)
+        self.edad_max_spin.setValue(60)
+        filters_layout.addRow("DOM_LOCALIDAD:", self.localidad_combo)
+        filters_layout.addRow("SEXO_ID:", self.sexo_combo)
+        self.respuesta_filter_combo.addItems(
+            [
+                "No activado",
+                "3.   Reserva",
+                "4.   Volver a llamar (indicar cuando)",
+            ]
+        )
+        self.respuesta_filter_combo.setCurrentText("No activado")
+        self.respuesta_filter_combo.currentTextChanged.connect(self._on_respuesta_filter_changed)
+        filters_layout.addRow("Respuesta:", self.respuesta_filter_combo)
+        filters_layout.addRow("Edad mín:", self.edad_min_spin)
+        filters_layout.addRow("Edad máx:", self.edad_max_spin)
+        filters_box.setLayout(filters_layout)
+
+
+        # Guión sepuede editar pero no se guarda, pon lo que quieras
+        self.script_btn = QPushButton("Selección guión")
+        self.script_btn.clicked.connect(self.select_script_docx)
+        self.campo1_edit = QTextEdit()
+        self.campo1_edit.setPlaceholderText(
+            "Carga un Word (.docx) para mostrar aquí el guión"
+        )
+        self.campo1_edit.setMinimumHeight(120)
+
+        # Boton de comprobar en el excel historial
+        self.comprobar_btn = QPushButton("Comprobar")
+        self.comprobar_btn.clicked.connect(self.handle_comprobar)
+
+        # Requisitos (solo leer)
+        self.requisitos_btn = QPushButton("Selección requisitos")
+        self.requisitos_btn.clicked.connect(self.select_requisitos_docx)
+        self.campo2_edit = QTextEdit()
+        self.campo2_edit.setReadOnly(True)
+        self.campo2_edit.setPlaceholderText(
+            "Carga un Word (.docx) para mostrar aquí los requisitos (solo lectura)."
+        )
+        self.campo2_edit.setMinimumHeight(80)
+
+        common_box_style = "background-color: #f0f0f0; padding: 6px; border-radius: 3px;"
+        self.campo1_edit.setStyleSheet(common_box_style)
+        self.campo2_edit.setStyleSheet(common_box_style)
+        # Botón LLAMAR
+        self.call_button = QPushButton("LLAMAR")
+        self.call_button.setStyleSheet("font-size: 18px; font-weight: bold; padding: 10px;")
+        self.call_button.clicked.connect(self.handle_call)
+        self.load_contact_button = QPushButton("CARGAR CONTACTO")
+        self.load_contact_button.setStyleSheet("font-size: 18px; font-weight: bold; padding: 10px;")
+        self.load_contact_button.clicked.connect(self.handle_load_contact)
+        left_layout.addLayout(file_layout)
+        left_layout.addWidget(filters_box)
+        left_layout.addWidget(self.script_btn)
+        left_layout.addWidget(self.campo1_edit)
+        left_layout.addWidget(self.requisitos_btn)
+        left_layout.addWidget(self.campo2_edit)
+        left_layout.addStretch()
+        buttons_layout = QHBoxLayout()
+        buttons_layout.addWidget(self.comprobar_btn)
+        buttons_layout.addWidget(self.load_contact_button)
+        buttons_layout.addWidget(self.call_button)
+        left_layout.addLayout(buttons_layout)
+        left_box.setLayout(left_layout)
+        
+        # Zona derecha: ficha de contacto
+        right_box = QGroupBox("Ficha de contacto actual")
+        right_layout = QVBoxLayout()
+        form_layout = QFormLayout()
+        self.nombre_label = QLabel("-")
+        self.apellido_label = QLabel("-")
+        self.email_label = QLabel("-")
+        form_layout.addRow("NOMBRE:", self.nombre_label)
+        form_layout.addRow("APELLIDO1:", self.apellido_label)
+        form_layout.addRow("EMAIL:", self.email_label)
+
+        self.respuesta_combo = QComboBox()
+        self.respuesta_combo.setEditable(True)
+        if self.respuesta_combo.lineEdit() is not None:
+            self.respuesta_combo.lineEdit().setPlaceholderText("")
+        self.observaciones_edit = QTextEdit()
+
+        form_layout.addRow("Respuesta:", self.respuesta_combo)
+        form_layout.addRow("Observaciones:", self.observaciones_edit)
+        right_layout.addLayout(form_layout)
+
+        self.lista_especial = QListWidget()
+        self.lista_especial.itemDoubleClicked.connect(self._on_lista_especial_double_clicked)
+        right_layout.addWidget(self.lista_especial)
+
+        self.save_button = QPushButton("GUARDAR")
+        self.save_button.setStyleSheet("font-size: 14px; font-weight: bold; padding: 6px;")
+        self.save_button.clicked.connect(self.handle_save)
+        right_layout.addWidget(self.save_button, alignment=Qt.AlignRight)
+        right_box.setLayout(right_layout)
+        main_layout.addWidget(left_box, stretch=1)
+        main_layout.addWidget(right_box, stretch=2)
+
+    def _set_initial_state(self):
+        self.call_button.setEnabled(False)
+        self.load_contact_button.setEnabled(False)
+        self.save_button.setEnabled(False)
+        self.localidad_combo.setEnabled(False)
+        self.sexo_combo.setEnabled(False)
+        self.respuesta_filter_combo.setEnabled(False)
+        self.edad_min_spin.setEnabled(False)
+        self.edad_max_spin.setEnabled(False)
+        self.lista_especial.setEnabled(False)
+        # Los Word se pueden seleccionar siempre, aun sin Excel cargado
+        self.script_btn.setEnabled(True)
+        self.requisitos_btn.setEnabled(True)
+
+    # ------------- Manejo de Word (.docx) -------------
+    def _read_docx_text(self, path: str) -> str:
+        try:
+            from docx import Document  # type: ignore
+        except Exception:
+            raise RuntimeError(
+                "Falta la librería 'python-docx' para leer archivos Word (.docx). "
+                "Instálala con: pip install python-docx"
+            )
+
+        doc = Document(path)
+        parts: List[str] = []
+        for p in doc.paragraphs:
+            txt = (p.text or "").rstrip()
+            if txt:
+                parts.append(txt)
+        return "\n".join(parts).strip()
+
+    def select_script_docx(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Seleccionar guión (Word)",
+            "",
+            "Documentos Word (*.docx)",
+        )
+        if not path:
+            return
+        try:
+            text = self._read_docx_text(path)
+            self.script_docx_path = path
+            self.campo1_edit.setPlainText(text)
+        except Exception as e:
+            self._show_error(f"No se pudo cargar el guión desde Word:\n{e}")
+
+    def select_requisitos_docx(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Seleccionar requisitos (Word)",
+            "",
+            "Documentos Word (*.docx)",
+        )
+        if not path:
+            return
+        try:
+            text = self._read_docx_text(path)
+            self.requisitos_docx_path = path
+            self.campo2_edit.setPlainText(text)
+        except Exception as e:
+            self._show_error(f"No se pudieron cargar los requisitos desde Word:\n{e}")
+
+    # ------------- Manejo de Excel -------------
+    def browse_excel(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Seleccionar archivo Excel",
+            "",
+            "Archivos Excel (*.xlsx)",
+        )
+        if path:
+            self.file_path_edit.setText(path)
+
+    def load_excel_clicked(self):
+        path = self.file_path_edit.text().strip()
+        if not path:
+            self._show_error("Debes seleccionar un Excel.")
+            return
+        if not os.path.exists(path):
+            self._show_error("El archivo Excel especificado no existe.")
+            return
+        try:
+            self.load_excel(path)
+            self._show_info("Excel cargado correctamente.")
+        except Exception as e:
+            self._show_error(f"Error al cargar el Excel:\n{e}")
+
+    def load_excel(self, path: str):
+        wb = load_workbook(path, data_only=True)
+
+        # buscar la hoja que tenga todas las columnas requeridas en la fila 1
+        sheet = None
+        headers: Dict[str, int] = {}
+        for candidate in wb.worksheets:
+            tmp_headers: Dict[str, int] = {}
+            for col in range(1, candidate.max_column + 1):
+                value = candidate.cell(row=1, column=col).value
+                if value is not None:
+                    tmp_headers[str(value)] = col
+            missing = [c for c in COL_REQUERIDAS if c not in tmp_headers]
+            if not missing:
+                sheet = candidate
+                headers = tmp_headers
+                break
+        if sheet is None:
+            raise ValueError(
+                "Faltan columnas requeridas en el Excel, comprueba que estén estas: "
+                + ", ".join(COL_REQUERIDAS)
+            )
+        self.excel_path = path
+        try:
+            self.excel_mtime = os.path.getmtime(path)
+        except OSError:
+            self.excel_mtime = None
+        self.workbook = wb
+        self.sheet = sheet
+        self.col_index = headers
+
+        # si la columna de en llamada todavia no existe la metemos a tomar por culo a la derecha
+        # max_column + 10 de margen pa no pisar nadaxd
+        if COL_EN_LLAMADA not in self.col_index:
+            real_max_col = sheet.max_column if sheet.max_column is not None else 1
+            safe_col = real_max_col + 10
+            self.col_index[COL_EN_LLAMADA] = safe_col
+
+        self._build_rows_cache_and_filters()
+
+        # respuestas de la segunda hoja IMPORTANTE QUE ESTÉ EN LA SEGUNDA HOJA, LA PRIMERA RESPUESTA EN LA LÍNEA 5
+        respuestas: List[str] = []
+        try:
+            if len(wb.worksheets) >= 2:
+                hoja_respuestas = wb.worksheets[1]
+                start_row = 5
+                end_row = min(133, hoja_respuestas.max_row)
+                for row in range(start_row, end_row + 1):
+                    val = hoja_respuestas.cell(row=row, column=2).value
+                    if val not in (None, ""):
+                        texto = str(val).strip()
+                        if texto:
+                            respuestas.append(texto)
+            respuestas_unicas = list(dict.fromkeys(respuestas))
+            self._set_respuestas_options(respuestas_unicas)
+        except Exception as e:
+            self._gestionar_error(e, "Cargar respuestas (Hoja 2 B5:B133)")
+
+        # Activar UI de filtros y llamadas
+        self.localidad_combo.setEnabled(True)
+        self.sexo_combo.setEnabled(True)
+        self.respuesta_filter_combo.setEnabled(True)
+        self.edad_min_spin.setEnabled(True)
+        self.edad_max_spin.setEnabled(True)
+        self.call_button.setEnabled(True)
+        self.load_contact_button.setEnabled(True)
+        self.save_button.setEnabled(True)
+        self.lista_especial.setEnabled(True)
+
+    def _build_rows_cache_and_filters(self):
+        assert self.sheet is not None
+        self.rows_cache.clear()
+        localidades = set()
+        sexos = set()
+        for row in range(2, self.sheet.max_row + 1):
+            row_data: Dict[str, Any] = {"_row": row}
+            for col_name, col_idx in self.col_index.items():
+                row_data[col_name] = self.sheet.cell(row=row, column=col_idx).value
+            self.rows_cache.append(row_data)
+            loc = row_data.get("DOM_LOCALIDAD")
+            sexo = row_data.get("SEXO_ID")
+            if loc not in (None, ""):
+                localidades.add(str(loc))
+            if sexo not in (None, ""):
+                sexos.add(str(sexo))
+        # rellenar con los valores únicos
+        self.localidad_combo.clear()
+        self.localidad_combo.addItem("Todos")
+        for val in sorted(localidades):
+            self.localidad_combo.addItem(val)
+        self.sexo_combo.clear()
+        self.sexo_combo.addItem("Todos")
+        for val in sorted(sexos):
+            self.sexo_combo.addItem(val)
+
+    # filtros y llamada 
+    def _row_matches_filters(self, row_data: Dict[str, Any]) -> bool:
+        # Filtro localidad
+        selected_loc = self.localidad_combo.currentText()
+        if selected_loc != "Todos":
+            if str(row_data.get("DOM_LOCALIDAD", "")).strip() != selected_loc:
+                return False
+        # Filtro sexo
+        selected_sexo = self.sexo_combo.currentText()
+        if selected_sexo != "Todos":
+            if str(row_data.get("SEXO_ID", "")).strip() != selected_sexo:
+                return False
+        # Filtro respuesta
+        selected_resp = self.respuesta_filter_combo.currentText()
+        if selected_resp not in ("Todos", "No activado"):
+            resp_val = row_data.get("Respuesta")
+            if resp_val is None or str(resp_val).strip() == "":
+                return False
+            if str(resp_val).strip() != selected_resp:
+                return False
+                
+        # Filtro edad
+        edad_min = self.edad_min_spin.value()
+        edad_max = self.edad_max_spin.value()
+        edad_val = row_data.get("EDAD")
+        if edad_val is None or str(edad_val).strip() == "":
+            return False
+        try:
+            edad_int = int(edad_val)
+        except Exception:
+            return False
+        if not (edad_min <= edad_int <= edad_max):
+            return False
+        return True
+
+    def _on_respuesta_filter_changed(self, selected: str):
+        if "Volver a llamar" in selected:
+            keyword = "Volver a llamar"
+        elif "Reserva" in selected:
+            keyword = "Reserva"
+        else:
+            self.lista_especial.clear()
+            return
+
+        self.lista_especial.clear()
+        for row_data in self.rows_cache:
+            resp_val = row_data.get("Respuesta")
+            if resp_val is None:
+                continue
+            resp_str = str(resp_val).strip()
+            if keyword not in resp_str:
+                continue
+            nombre = str(row_data.get("NOMBRE") or "").strip()
+            apellido = str(row_data.get("APELLIDO1") or "").strip()
+            texto = (nombre + " " + apellido).strip() or "-"
+            item = QListWidgetItem(texto)
+            item.setData(Qt.UserRole, row_data)
+            self.lista_especial.addItem(item)
+
+    def _on_lista_especial_double_clicked(self, item: QListWidgetItem):
+        row_data = item.data(Qt.UserRole)
+        if not isinstance(row_data, dict):
+            self._show_error("No se pudo obtener el contacto asociado.")
+            return
+
+        phone = self._select_phone_number(row_data)
+        if phone is None:
+            self._show_error("El contacto seleccionado no tiene un teléfono válido.")
+            return
+
+        # mismo flujo que en handle_call tras elegir contacto
+        if self.current_row_info is not None:
+            self._release_row_lock(self.current_row_info["data"])
+        self._acquire_row_lock(row_data)
+        self.current_row_info = {"data": row_data, "phone": phone}
+        self._show_contact(row_data)
+        self._open_dialer(phone)
+
+    def _row_matches_respuesta(self, row_data: Dict[str, Any]) -> bool:
+        selected_respuesta = self.respuesta_combo.currentText()
+        if selected_respuesta != "Todos":
+            if str(row_data.get("Respuesta", "")).strip() != selected_respuesta:
+                return False
+        return True
+
+    def _row_is_already_called(self, row_data: Dict[str, Any]) -> bool:
+        respuesta = row_data.get("Respuesta")
+        if respuesta is None or str(respuesta).strip() == "":
+            return False  # sin respuesta: pendiente de llamar
+        respuesta_str = str(respuesta).strip()
+        if respuesta_str == RESPUESTA_NO_CONTESTA:
+            return False  # "no contesta" pues pal final
+        return True  # si tiene otra respuesta no le llammos otra vez
+
+    def _row_is_being_called(self, row_data: Dict[str, Any]) -> bool:
+        # devuelve true si otro compi esta llamando a este numero
+        # chequeamos en el excel para no montarnos unos encima de otros
+        en_llamada = row_data.get(COL_EN_LLAMADA)
+        if en_llamada is None or str(en_llamada).strip() == "":
+            return False
+        return str(en_llamada).strip() != OPERADOR_ID
+
+    def _select_phone_number(self, row_data: Dict[str, Any]) -> Optional[str]:
+        def is_valid_phone(val: Any) -> bool:
+            if val is None:
+                return False
+            # Dejar solo dígitos para validar longitud y contenido
+            s = "".join(filter(str.isdigit, str(val)))
+            if not s:
+                return False
+            
+            # si tiene prefijo 
+            if s.startswith("34"):
+                # 11 dígitos en total (34 + 9 del móvil) y que sea móvil (6 o 7) jaja six seven
+                return len(s) == 11 and s[2] in ("6", "7")
+            if s[0] in ("6", "7"):
+                return len(s) == 9
+                
+            return False
+
+        tel1 = row_data.get("TELEFONO1")
+        tel2 = row_data.get("TELEFONO2")
+        if is_valid_phone(tel1):
+            return "".join(filter(str.isdigit, str(tel1)))
+        if is_valid_phone(tel2):
+            return "".join(filter(str.isdigit, str(tel2)))
+        return None
+
+    def handle_call(self):
+        if not self.rows_cache:
+            self._show_error("No hay filas en el Excel cargado.")
+            return
+
+        # refrescamos porsiaca antes de buscar a que este libre
+        try:
+            self._reload_rows_cache_from_disk()
+        except Exception as e:
+            self._show_error(f"No se pudo leer el estado actualizado del Excel:\n{e}")
+            return
+
+        # dos listas, los no_contesta los mandamos pal final pa q no molesten
+        candidates_normal: List[Dict[str, Any]] = []
+        candidates_no_contesta: List[Dict[str, Any]] = []
+
+        for row_data in self.rows_cache:
+            if not self._row_matches_filters(row_data):
+                continue
+            phone = self._select_phone_number(row_data)
+            if phone is None:
+                continue
+            if self._row_is_already_called(row_data):
+                continue  # ya gestionada con otra respuesta, la saltamos para siempre
+            if self._row_is_being_called(row_data):
+                continue  # otro operador está en esa fila ahora mismo
+
+            respuesta = row_data.get("Respuesta")
+            respuesta_str = str(respuesta).strip() if respuesta is not None else ""
+            if respuesta_str == RESPUESTA_NO_CONTESTA:
+                candidates_no_contesta.append(row_data)
+            else:
+                candidates_normal.append(row_data)
+
+        # Elegimos primero de la lista normal, si no hay, del grupo "no contesta"
+        chosen: Optional[Dict[str, Any]] = None
+        if candidates_normal:
+            chosen = candidates_normal[0]
+        elif candidates_no_contesta:
+            chosen = candidates_no_contesta[0]
+
+        if chosen is None:
+            self._show_error("No se han encontrado contactos que cumplan los filtros.")
+            return
+
+        phone = self._select_phone_number(chosen)
+
+        # soltar lo anterior q teniamos trincado
+        if self.current_row_info is not None:
+            self._release_row_lock(self.current_row_info["data"])
+
+        # bloquear el q hemos pillao
+        self._acquire_row_lock(chosen)
+
+        self.current_row_info = {"data": chosen, "phone": phone}
+        self.current_row_disk_snapshot = {
+            "Respuesta": chosen.get("Respuesta"),
+            "Observaciones": chosen.get("Observaciones"),
+        }
+        self._show_contact(chosen)
+        self._open_dialer(phone)
+
+    def handle_load_contact(self):
+        if not self.rows_cache:
+            self._show_error("No hay filas en el Excel cargado.")
+            return
+
+        # volver a leer q igual otro ya ha pillao el contacto este
+        try:
+            self._reload_rows_cache_from_disk()
+        except Exception as e:
+            self._show_error(f"No se pudo leer el estado actualizado del Excel:\n{e}")
+            return
+
+        candidates_normal: List[Dict[str, Any]] = []
+        candidates_no_contesta: List[Dict[str, Any]] = []
+
+        def add_candidate(row_data: Dict[str, Any]):
+            respuesta = row_data.get("Respuesta")
+            respuesta_str = str(respuesta).strip() if respuesta is not None else ""
+            if respuesta_str == RESPUESTA_NO_CONTESTA:
+                candidates_no_contesta.append(row_data)
+            else:
+                candidates_normal.append(row_data)
+
+        # respetar bloqueos
+        for row_data in self.rows_cache:
+            if not self._row_matches_filters(row_data):
+                continue
+            if self._row_is_being_called(row_data):
+                continue
+            add_candidate(row_data)
+
+        # esto es solo pa pruebas pa que no pete hasta que nos den el número de twilio
+        if not candidates_normal and not candidates_no_contesta:
+            for row_data in self.rows_cache:
+                if not self._row_matches_filters(row_data):
+                    continue
+                add_candidate(row_data)
+
+        chosen: Optional[Dict[str, Any]] = None
+        if candidates_normal:
+            chosen = candidates_normal[0]
+        elif candidates_no_contesta:
+            chosen = candidates_no_contesta[0]
+
+        if chosen is None:
+            self._show_error("No se han encontrado contactos que cumplan los filtros.")
+            return
+
+        phone = self._select_phone_number(chosen)
+        if phone is None:
+            phone = ""
+
+        # liberamos
+        if self.current_row_info is not None:
+            self._release_row_lock(self.current_row_info["data"])
+
+        # trincamos la fila!!
+        self._acquire_row_lock(chosen)
+
+        self.current_row_info = {"data": chosen, "phone": phone}
+        self.current_row_disk_snapshot = {
+            "Respuesta": chosen.get("Respuesta"),
+            "Observaciones": chosen.get("Observaciones"),
+        }
+        self._show_contact(chosen)
+
+    def _reload_rows_cache_from_disk(self):
+        # pa no comerse medio giga de ram recargando el excel entero
+        # leemos a pelo nomas lo q nos importa
+        if self.excel_path is None or self.sheet is None:
+            return
+        wb_fresh = load_workbook(self.excel_path, data_only=True)
+        sheet_fresh = wb_fresh[self.sheet.title] if self.sheet is not None else wb_fresh.active
+
+        col_en_llamada = self.col_index.get(COL_EN_LLAMADA)
+        col_respuesta = self.col_index.get("Respuesta")
+
+        for row_data in self.rows_cache:
+            row_idx = row_data["_row"]
+            if col_en_llamada is not None:
+                row_data[COL_EN_LLAMADA] = sheet_fresh.cell(row=row_idx, column=col_en_llamada).value
+            if col_respuesta is not None:
+                row_data["Respuesta"] = sheet_fresh.cell(row=row_idx, column=col_respuesta).value
+
+    def _acquire_row_lock(self, row_data: Dict[str, Any]):
+       
+        if self.excel_path is None:
+            return
+        row_idx = row_data["_row"]
+        col_en_llamada = self.col_index.get(COL_EN_LLAMADA)
+        if col_en_llamada is None:
+            return
+        try:
+            with excel_file_lock(self.excel_path):
+                wb = load_workbook(self.excel_path, data_only=False)
+                sheet = wb[self.sheet.title] if self.sheet is not None else wb.active
+                # Asegurarse de que la cabecera de la columna existe
+                if sheet.cell(row=1, column=col_en_llamada).value is None:
+                    sheet.cell(row=1, column=col_en_llamada, value=COL_EN_LLAMADA)
+                sheet.cell(row=row_idx, column=col_en_llamada, value=OPERADOR_ID)
+                wb.save(self.excel_path)
+            row_data[COL_EN_LLAMADA] = OPERADOR_ID
+        except ExcelLockTimeout as e:
+            self._show_error(str(e))
+        except Exception as e:
+            self._show_error(f"Error al marcar fila en llamada:\n{e}")
+
+    def _release_row_lock(self, row_data: Dict[str, Any]):
+        # quitamos la marquita nuestra del excel para los compis
+        if self.excel_path is None:
+            return
+        en_llamada = row_data.get(COL_EN_LLAMADA)
+        if en_llamada is None or str(en_llamada).strip() != OPERADOR_ID:
+            return
+        row_idx = row_data["_row"]
+        col_en_llamada = self.col_index.get(COL_EN_LLAMADA)
+        if col_en_llamada is None:
+            return
+        try:
+            with excel_file_lock(self.excel_path):
+                wb = load_workbook(self.excel_path, data_only=False)
+                sheet = wb[self.sheet.title] if self.sheet is not None else wb.active
+                sheet.cell(row=row_idx, column=col_en_llamada, value=None)
+                wb.save(self.excel_path)
+            row_data[COL_EN_LLAMADA] = None
+        except ExcelLockTimeout as e:
+            self._show_error(str(e))
+        except Exception as e:
+            self._show_error(f"Error al liberar bloqueo de fila:\n{e}")
+
+    def _show_contact(self, row_data: Dict[str, Any]):
+        nombre = row_data.get("NOMBRE", "")
+        apellido = row_data.get("APELLIDO1", "")
+        email = row_data.get("EMAIL", "")
+        respuesta = row_data.get("Respuesta", "")
+        observaciones = row_data.get("Observaciones", "")
+        self.nombre_label.setText(str(nombre) if nombre is not None else "-")
+
+        self.apellido_label.setText(str(apellido) if apellido is not None else "-")
+        self.email_label.setText(str(email) if email is not None else "-")
+        self.respuesta_combo.setEditText(str(respuesta) if respuesta is not None else "")
+        self.observaciones_edit.setPlainText(str(observaciones) if observaciones is not None else "")
+
+    def _open_dialer(self, phone: str):
+        phone = str(phone).strip()
+        if not phone.startswith("+"):
+            if phone.startswith("34"):
+                phone = "+" + phone
+            else:
+                phone = "+34" + phone
+
+        try:
+            resp = requests.get(
+                f"{SERVER_URL.rstrip('/')}/token",
+                params={"agent_id": AGENT_ID},
+                timeout=6,
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            token = data.get("token")
+            if not token:
+                raise ValueError("El servidor no devolvió el token (campo 'token' vacío).")
+
+            import tempfile
+            import threading
+            import http.server
+            import socketserver
+
+            twilio_js_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "twilio.min.js")
+            with open(twilio_js_path, "r", encoding="utf-8") as f:
+                twilio_js = f.read()
+
+            html_template = """<!DOCTYPE html>
+            <html lang="es">
+            <head>
+                <meta charset="UTF-8">
+                <title>SocioGraph Softphone V4</title>
+                <script>[[TWILIO_JS]]</script>
+                <style>
+                    body { font-family: sans-serif; background: #003366; color: white; 
+                           display: flex; flex-direction: column; align-items: center; 
+                           justify-content: center; height: 100vh; margin: 0; gap: 20px; }
+                    #status { font-size: 14px; color: #00d2ff; }
+                    #phone { font-size: 26px; font-weight: bold; color: #fff; }
+                    #btn-close-manual { 
+                        background: #4a5568; color: white; border: none; padding: 20px 40px; 
+                        border-radius: 10px; font-weight: bold; cursor: not-allowed; opacity: 0.3;
+                        order: -1; 
+                    }
+                    button { padding: 15px 30px; border-radius: 50px; border: none; font-size: 16px; cursor: pointer; }
+                    #btn-call { background: #48bb78; color: white; }
+                    #btn-hang { background: #f56565; color: white; display: none; }
+                </style>
+            </head>
+            <body>
+                <button id="btn-close-manual" onclick="window.close()" disabled>✖ ESPERANDO FIN DE LLAMADA</button>
+                <div id="status">Iniciando Softphone V4...</div>
+                <div id="phone">[[PHONE]]</div>
+                <button id="btn-call" onclick="makeCall()"> Llamar</button>
+                <button id="btn-hang" onclick="hangUp()"> Colgar</button>
+
+                <script>
+                    var device = new Twilio.Device("[[TOKEN]]", { logLevel: 1 });
+                    device.register();
+
+                    function finishSoftphone() {
+                        document.getElementById('status').textContent = 'Llamada finalizada';
+                        document.getElementById('btn-call').style.display = 'none';
+                        document.getElementById('btn-hang').style.display = 'none';
+                        
+                        var closeBtn = document.getElementById('btn-close-manual');
+                        closeBtn.disabled = false;
+                        closeBtn.style.opacity = '1';
+                        closeBtn.style.background = '#48bb78'; // Cambia a verde al terminar
+                        closeBtn.style.cursor = 'pointer';
+                        closeBtn.textContent = ' X CERRAR PESTAÑA ';
+
+                        setTimeout(function() {
+                            window.open('', '_self', ''); 
+                            window.close();
+                        }, 1000);
+                    }
+
+                    device.on('registered', function() {
+                        document.getElementById('status').textContent = 'Listo';
+                        makeCall();
+                    });
+
+                    device.on('disconnect', function() {
+                        finishSoftphone();
+                    });
+
+                    async function makeCall() {
+                        const conn = await device.connect({ params: { To: "[[PHONE]]" } });
+                        document.getElementById('status').textContent = 'Llamando...';
+                        document.getElementById('btn-call').style.display = 'none';
+                        document.getElementById('btn-hang').style.display = 'inline-block';
+                        
+                        conn.on('accept', function() {
+                            document.getElementById('status').textContent = 'En llamada ✓';
+                        });
+
+                        conn.on('disconnect', function() {
+                            finishSoftphone();
+                        });
+                    }
+
+                    function hangUp() { device.disconnectAll(); }
+                </script>
+            </body>
+            </html>"""
+
+            html_content = html_template.replace("[[TWILIO_JS]]", twilio_js)
+            html_content = html_content.replace("[[TOKEN]]", token)
+            html_content = html_content.replace("[[PHONE]]", phone)
+
+            html_bytes = html_content.encode("utf-8")
+
+            class SoftphoneHandler(http.server.BaseHTTPRequestHandler):
+                def do_GET(self):
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Content-Length", str(len(html_bytes)))
+                    self.send_header("Cache-Control", "no-cache, no-store, must-revalidate")
+                    self.send_header("Pragma", "no-cache")
+                    self.send_header("Expires", "0")
+                    self.end_headers()
+                    self.wfile.write(html_bytes)
+                def log_message(self, format, *args):
+                    pass
+
+            server = socketserver.TCPServer(("127.0.0.1", 0), SoftphoneHandler)
+            port = server.server_address[1]
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            webbrowser.open(f"http://127.0.0.1:{port}")
+        except requests.exceptions.ConnectionError:
+            self._show_error(
+                "No se pudo conectar a Twilio Functions.\n\n"
+                f"Comprueba tu conexión a internet y que SERVER_URL es correcto:\n{SERVER_URL}"
+            )
+        except requests.exceptions.Timeout:
+            self._show_error(
+                "Timeout conectando a Twilio Functions.\n\n"
+                f"Comprueba tu conexión a internet:\n{SERVER_URL}"
+            )
+        except requests.exceptions.HTTPError as e:
+            self._show_error(f"El servidor de softphone devolvió error HTTP:\n{e}")
+        except ValueError as e:
+            self._show_error(str(e))
+        except Exception as e:
+            self._show_error(f"Error al iniciar la llamada:\n{e}")
+
+    def handle_comprobar(self):
+        # comprobantes de que el usuario lo ha hecho bien
+        if self.current_row_info is None:
+            self._show_error("Primero carga un contacto para poder comprobar.")
+            return
+
+        # histórico para comprobar que este tío no vino antes
+        historico_path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Seleccionar Excel Histórico",
+            "",
+            "Archivos Excel (*.xlsx)",
+        )
+        if not historico_path:
+            return
+        if not os.path.exists(historico_path):
+            self._show_error("El archivo Histórico especificado no existe.")
+            return
+
+        row_data = self.current_row_info["data"]
+        nombre_buscar = str(row_data.get("NOMBRE") or "").strip().upper()
+        tel1_buscar   = str(row_data.get("TELEFONO1") or "").strip()
+        tel2_buscar   = str(row_data.get("TELEFONO2") or "").strip()
+
+        try:
+            wb_hist = load_workbook(historico_path, data_only=True, read_only=True)
+            sheet_hist = wb_hist.active
+
+            # putas tildes y movidas, lo pongo todo plano 
+            import unicodedata
+            def _norm(s: str) -> str:
+                s = unicodedata.normalize("NFD", s)
+                s = "".join(c for c in s if unicodedata.category(c) != "Mn")
+                return " ".join(s.upper().split())
+
+            headers_hist: Dict[str, int] = {}   # clave original -> col
+            headers_norm: Dict[str, int] = {}   # clave normalizada -> col
+            header_row = None
+
+            # Buscar la fila de cabeceras (puede no estar en la fila 1)
+            wb_hist_tmp = load_workbook(historico_path, data_only=True)
+            sheet_tmp = wb_hist_tmp.active
+            for r in range(1, min(10, sheet_tmp.max_row + 1)):
+                for c in range(1, sheet_tmp.max_column + 1):
+                    v = sheet_tmp.cell(row=r, column=c).value
+                    if v is not None:
+                        key = str(v).strip()
+                        headers_hist[key] = c
+                        headers_norm[_norm(key)] = c
+                        header_row = r
+                if header_row is not None:
+                    break
+            data_start_row = (header_row + 1) if header_row else 2
+            wb_hist_tmp.close()
+
+            col_nombre = headers_norm.get("NOMBRE")
+            col_tel    = headers_norm.get("TELEFONO") 
+            col_fecha  = headers_norm.get("FECHA EN LA QUE PARTICIPO")
+
+            if col_nombre is None or col_tel is None:
+                self._show_error(
+                    "El Excel Histórico no tiene las columnas esperadas.\n"
+                    "Se necesitan al menos: NOMBRE, TELEFONO\n"
+                    f"Originales: {list(headers_hist.keys())}\n"
+                    f"Normalizadas: {list(headers_norm.keys())}"
+                )
+                wb_hist.close()
+                return
+
+            encontrado = False
+            fecha_participacion = None
+
+            for row in range(data_start_row, sheet_hist.max_row + 1):
+                nombre_hist = str(sheet_hist.cell(row=row, column=col_nombre).value or "").strip().upper()
+                tel_hist    = str(sheet_hist.cell(row=row, column=col_tel).value or "").strip()
+
+                # tiene q tener el mismo nombre y algun telefono iwual
+                nombre_ok = nombre_hist == nombre_buscar and nombre_hist != ""
+                tel_ok = (
+                    (tel1_buscar and tel1_buscar == tel_hist) or
+                    (tel2_buscar and tel2_buscar == tel_hist)
+                )
+
+                if nombre_ok and tel_ok:
+                    encontrado = True
+                    if col_fecha:
+                        fecha_participacion = sheet_hist.cell(row=row, column=col_fecha).value
+                    break
+
+            wb_hist.close()
+
+            if encontrado:
+                import datetime as _dt
+                if fecha_participacion in (None, ""):
+                    fecha_str = "fecha desconocida"
+                elif isinstance(fecha_participacion, (_dt.datetime, _dt.date)):
+                    fecha_str = fecha_participacion.strftime("%d/%m/%Y")
+                else:
+                    fecha_str = str(fecha_participacion).strip() or "fecha desconocida"
+                QMessageBox.warning(
+                    self,
+                    "Ya participó",
+                    f"Este contacto ya aparece en el Histórico.\n\nFecha en la que participó: {fecha_str}\n\n"
+                    "(Puedes guardarlo igualmente, pregunta al coordinador.)"
+                )
+            else:
+                QMessageBox.information(
+                    self,
+                    "No encontrado",
+                    "Este contacto NO está en el Excel Histórico.\n\n"
+                    "(Puedes guardarlo normal)"
+                )
+
+        except Exception as e:
+            self._show_error(f"Error al comprobar el Histórico:\n{e}")
+
+    def handle_save(self):
+        if self.current_row_info is None:
+            self._show_error("Selecciona un contacto")
+            return
+        if self.workbook is None or self.sheet is None or self.excel_path is None:
+            self._show_error("No hay libro de Excel cargado")
+            return
+
+        row_data = self.current_row_info["data"]
+        row_idx = row_data["_row"]
+        try:
+            respuesta_text = self.respuesta_combo.currentText()
+            observaciones_text = self.observaciones_edit.toPlainText()
+            col_resp = self.col_index["Respuesta"]
+            col_obs = self.col_index["Observaciones"]
+            col_en_llamada = self.col_index.get(COL_EN_LLAMADA)
+
+            with excel_file_lock(self.excel_path):
+                wb = load_workbook(self.excel_path, data_only=False)
+                sheet = wb[self.sheet.title] if self.sheet is not None else wb.active
+
+            
+                # si nos han pisado nuestro bloqueo es que ha pasao algun mambo raro, no guardamos
+                if col_en_llamada is not None:
+                    current_lock = sheet.cell(row=row_idx, column=col_en_llamada).value
+                    if current_lock is None or str(current_lock).strip() != OPERADOR_ID:
+                        self._show_error(
+                            "Ojo que alguien nos ha pisado la fila, no se puede guardar esto!!"
+                        )
+                        return
+
+                # si nadie nos jodio somo los reyes, guardamos el textooooo
+                sheet.cell(row=row_idx, column=col_resp, value=respuesta_text)
+                sheet.cell(row=row_idx, column=col_obs, value=observaciones_text)
+
+                # venga liberamos al acabar
+                if col_en_llamada is not None:
+                    if sheet.cell(row=1, column=col_en_llamada).value is None:
+                        sheet.cell(row=1, column=col_en_llamada, value=COL_EN_LLAMADA)
+                    sheet.cell(row=row_idx, column=col_en_llamada, value=None)
+
+                wb.save(self.excel_path)
+
+            # Actualizar referencias internas y cache
+            self.workbook = wb
+            self.sheet = sheet
+            try:
+                self.excel_mtime = os.path.getmtime(self.excel_path)
+            except OSError:
+                self.excel_mtime = None
+
+            row_data["Respuesta"] = respuesta_text
+            row_data["Observaciones"] = observaciones_text
+            row_data[COL_EN_LLAMADA] = None  # liberado en cache local también
+            self.current_row_disk_snapshot = None
+
+            # Limpiar current_row_info pa que no se pueda guardar dos veces 
+            self.current_row_info = None
+
+            self._show_info("Cambios guardados en el Excel")
+        except ExcelLockTimeout as e:
+            self._show_error(str(e))
+        except Exception as e:
+            self._show_error(f"Error al guardar en el Excel:\n{e}")
+
+    def closeEvent(self, event):
+        
+        if self.current_row_info is not None:
+            self._release_row_lock(self.current_row_info["data"])
+        super().closeEvent(event)
+
+    def _gestionar_error(self, error: Exception, contexto: str = ""):
+        mensaje = f"{type(error).__name__}: {error}"
+        if contexto:
+            mensaje = f"[{contexto}] {mensaje}"
+        self._registrar_error(mensaje)
+        self._show_error(mensaje)
+
+    def _registrar_error(self, mensaje: str):
+        try:
+            log_path = os.path.join(os.path.dirname(sys.argv[0]), "errores_app.log")
+            with open(log_path, "a", encoding="utf-8") as f:
+                f.write(mensaje + "\n")
+        except Exception:
+            pass
+
+    def _show_error(self, message: str):
+        QMessageBox.critical(self, "Error", message)
+
+    def _show_info(self, message: str):
+        QMessageBox.information(self, "Aceptado", message)
+
+
+
+class SoftphoneWindow(QWidget):
+    
+
+    def __init__(self, token: str, phone: str, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Softphone")
+        self.resize(340, 460)
+        layout = QVBoxLayout(self)
+        from PyQt5.QtWebEngineWidgets import QWebEngineSettings
+        self.web_view = QWebEngineView()
+        self.web_view.settings().setAttribute(
+            QWebEngineSettings.ScreenCaptureEnabled, True
+        )
+        layout.addWidget(self.web_view)
+        self.web_view.setHtml(self._build_html(token, phone), QUrl("about:blank"))
+
+    def _build_html(self, token: str, phone: str) -> str:
+        import os
+        twilio_js_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "twilio.min.js")
+        with open(twilio_js_path, "r", encoding="utf-8") as f:
+            twilio_js_content = f.read()
+        return f"""<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8">
+  <script>{twilio_js_content}</script>
+  <style>
+    body {{ font-family: Arial, sans-serif; background: #1a1a2e; color: #eee;
+           display: flex; flex-direction: column; align-items: center;
+           justify-content: center; height: 100vh; margin: 0; gap: 16px; }}
+    #status {{ font-size: 13px; color: #a0aec0; }}
+    #phone  {{ font-size: 22px; font-weight: bold; color: #90cdf4; }}
+    button  {{ padding: 12px 28px; border: none; border-radius: 50px;
+               font-size: 15px; font-weight: bold; cursor: pointer; }}
+    #btn-hang {{ background: #fc8181; color: white; display: none; }}
+    #btn-call {{ background: #48bb78; color: white; }}
+  </style>
+</head>
+<body>
+  <div id="status">Iniciando...</div>
+  <div id="phone">{phone}</div>
+  <button id="btn-call" onclick="makeCall()"> Llamar</button>
+  <button id="btn-hang" onclick="hangUp()"> Colgar</button>
+ <script>
+    var device;
+    var conn;
+
+    device = new Twilio.Device("{token}", {{ logLevel: 1 }});
+    device.register();
+
+    device.on('registered', function() {{
+      document.getElementById("status").textContent = "Listo";
+      makeCall();
+    }});
+
+    device.on('error', function(err) {{
+      document.getElementById("status").textContent = "Error: " + err.message;
+    }});
+
+    device.on('disconnect', function() {{
+    document.getElementById('status').textContent = 'Llamada finalizada (cerrando pestaña...)';
+    setTimeout(function() {{
+        window.open('', '_self', ''); 
+        window.close();
+        // Si window.close() falla (bloqueo del navegador), mostramos instrucciones
+        document.getElementById('status').textContent = 'Llamada terminada. Ya puedes cerrar esta pestaña.';
+    }}, 1500);
+    }});
+
+    async function makeCall() {{
+      conn = await device.connect({{ params: {{ To: "{phone}" }} }});
+      document.getElementById("status").textContent = "Llamando...";
+      document.getElementById("btn-call").style.display = "none";
+      document.getElementById("btn-hang").style.display = "inline-block";
+      conn.on('accept', function() {{
+        document.getElementById("status").textContent = "En llamada ";
+      }});
+    }}
+
+    function hangUp() {{ device.disconnectAll(); }}
+  </script>
+</body>
+</html>"""
+
+
+def main():
+    app = QApplication(sys.argv)
+    window = CallApp()
+    window.show()
+    sys.exit(app.exec_())
+
+if __name__ == "__main__":
+    main()

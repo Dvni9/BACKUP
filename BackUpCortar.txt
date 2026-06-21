@@ -1,0 +1,143 @@
+'''
+Si lees esto, espero que te vaya muy bien, esto es básicamente un módulo enorme de FFmpeg, lo he intentado hacer lo más modular y deconstruible posible.
+Esto lo puedes usar incluso si eres un vibecoder, no te preocupes.
+
+Esto me lo pulo en 2 horas, y una de ellas es pa que quede medio bonito
+La otra es pa que no explote si alguien sube un archivo que no es un audio
+Start date: 21/04/2026 9:30
+ETE: 21/04/2026 11:30
+End date: 21/04/2026 
+
+DSML
+'''
+import tkinter as tk
+from tkinter import filedialog, messagebox
+import subprocess
+import os
+import sys
+from PIL import Image, ImageTk
+
+def get_base_path():
+    """Devuelve la ruta absoluta"""
+    if hasattr(sys, '_MEIPASS'):
+        return sys._MEIPASS
+    return os.path.dirname(os.path.abspath(__file__))
+
+BASE_DIR = get_base_path()
+
+class CortadorAudioApp:
+    def __init__(self, root):
+        self.root = root
+        self.root.title("Cortador de audio SG")
+        self.root.geometry("450x300")
+        self.root.configure(padx=20, pady=20)
+        
+        self.ruta_archivo = tk.StringVar()
+        self.directorio_salida = ""
+        
+        
+        tk.Label(root, text="Archivo a subir :").pack(anchor="w")
+        
+        frame_archivo = tk.Frame(root)
+        frame_archivo.pack(fill="x", pady=5)
+        
+        tk.Entry(frame_archivo, textvariable=self.ruta_archivo, state="readonly", width=40).pack(side="left", fill="x", expand=True)
+        tk.Button(frame_archivo, text="Subir", command=self.seleccionar_archivo).pack(side="right", padx=5)
+        
+        tk.Label(root, text="Minutos por fragmento:").pack(anchor="w", pady=(10, 0))
+        
+        frame_minutos = tk.Frame(root)
+        frame_minutos.pack(fill="x", pady=5)
+        
+        self.input_minutos = tk.Spinbox(frame_minutos, from_=1, to=120, increment=1, width=10) #que útil ngl esto pa aumentar la duración del fragmento
+        self.input_minutos.delete(0, "end")
+        self.input_minutos.insert(0, "30") #30 minutos por defecto
+        self.input_minutos.pack(side="left")
+        
+        try:
+            ruta_logo = os.path.join(BASE_DIR, "logo.png")#esto me lo ha añadido el agente, es de lo más útil que he visto en python
+            #esto usa BASE_DIR que hemos creado arriba para saber siempre dónde está todo (e incluyee soporte para PyInstaller) 
+            img = Image.open(ruta_logo)
+            img.thumbnail((70, 70)) # redimensiona el logo para que no sea gigante 
+            self.img_logo = ImageTk.PhotoImage(img)
+            tk.Label(frame_minutos, image=self.img_logo).pack(side="right", padx=15)
+        except Exception as e:
+            tk.Label(frame_minutos, text=f"[Error cargando logo]").pack(side="right", padx=15)
+            #print(f"Error específico con el logo: {e}")
+        
+        tk.Button(root, text="Cortar", command=self.procesar_audio, bg="#2478BE", fg="white").pack(fill="x", pady=20)
+        
+        self.btn_descargar = tk.Button(root, text="Abrir carpeta", command=self.abrir_carpeta, state="disabled", bg="#2478BE", fg="white")
+        self.btn_descargar.pack(fill="x")
+
+    def seleccionar_archivo(self):
+        archivo = filedialog.askopenfilename(
+            title="Seleccionar Audio", 
+            filetypes=(("Archivos de Audio", "*.mp3 *.wav *.m4a *.aac *.flac *.ogg"), ("Todos los archivos", "*.*"))
+        )
+        if archivo:
+            self.ruta_archivo.set(archivo)
+            self.directorio_salida = os.path.dirname(archivo)
+            # apagar botón de gaurdar al elegir nuevo archivo
+            self.btn_descargar.config(state="disabled")
+
+    def procesar_audio(self):
+        archivo_entrada = self.ruta_archivo.get()
+        if not archivo_entrada:#esto por si algún listo decide no subir archivo
+            messagebox.showwarning("Atención", "Oye, sube un archivo, de audio a poder ser.")
+            return
+
+        try: #esto por si algún listo decide poner menos de 1 minuto
+            minutos = int(self.input_minutos.get())
+            if minutos <= 0:
+                raise ValueError
+        except ValueError:
+            messagebox.showerror("Error", "Los minutos deben ser un número entero mayor que 0.")
+            return
+
+        tiempo_segmento = minutos * 60
+
+        nombre_base = os.path.basename(archivo_entrada)
+        nombre_sin_ext, ext = os.path.splitext(nombre_base)
+        
+        salida_patron = os.path.join(self.directorio_salida, f"{nombre_sin_ext}_fragmento_%d{ext}") #esto es paraponer los nombres a los fragmentos resultantes
+
+        # Buscamos el ffmpeg en la misma carpeta del script/ejecutable (BASE_DIR)
+        ruta_ffmpeg = os.path.join(BASE_DIR, "ffmpeg.exe" if os.name == 'nt' else "ffmpeg")
+        if not os.path.exists(ruta_ffmpeg):
+            ruta_ffmpeg = "ffmpeg" # Si no está en la carpeta, probamos con el del sistema
+            
+        # Comando ffmpeg  
+        comando = [
+            ruta_ffmpeg,
+            "-y", # Sobrescribe si ya existían para evitar que se bloquee el script
+            "-i", archivo_entrada,
+            "-f", "segment",
+            "-segment_time", str(tiempo_segmento),
+            "-c", "copy",
+            salida_patron
+        ]
+
+        try:
+            info_creacion = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0 #esto es para que no salga el cmd que puede dar sustaco, meramente estético, quitar si da problemas
+            subprocess.run(comando, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=info_creacion)
+            
+            messagebox.showinfo("Completado", "El audio ha sido fragmentado correctamente.")
+            self.btn_descargar.config(state="normal")
+          #gestión de errores final  
+        except FileNotFoundError:
+            messagebox.showerror("Error", "No se encontró ffmpeg. Dile al DPTO Info de SG que instale ffmpeg en la misma carpeta.")
+        except subprocess.CalledProcessError as e:
+            mensaje = e.stderr.decode('utf-8', errors='ignore')
+            messagebox.showerror("Error en FFmpeg", f"Fallo cortando:\n{mensaje}")
+        except Exception as e:
+            messagebox.showerror("Error", f"Fallo : {str(e)}")
+
+    def abrir_carpeta(self):
+        if self.directorio_salida and os.path.exists(self.directorio_salida):
+            os.startfile(self.directorio_salida)
+
+if __name__ == "__main__":
+    root = tk.Tk()
+    app = CortadorAudioApp(root)
+    root.mainloop()
